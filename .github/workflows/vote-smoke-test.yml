@@ -1,0 +1,90 @@
+name: Vote Docker Smoke Test
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  vote-smoke-test:
+    name: Build and smoke-test vote image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    env:
+      IMAGE_NAME: vote-smoke-test:pr
+      CONTAINER_NAME: vote-smoke-test
+      HOST_PORT: "8080"
+      CONTAINER_PORT: "80"
+      TIMEOUT_SECONDS: "30"
+
+    steps:
+      - name: Checkout pull request code
+        uses: actions/checkout@v4
+
+      - name: Log commit and tool versions
+        run: |
+          echo "Tested checkout SHA: $(git rev-parse HEAD)"
+          echo "PR head SHA: ${{ github.event.pull_request.head.sha }}"
+          docker --version
+          curl --version | head -n 1
+
+      - name: Build vote Docker image
+        run: |
+          docker build \
+            -f ./vote/Dockerfile \
+            -t "$IMAGE_NAME" \
+            ./vote
+
+      - name: Start vote container
+        run: |
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            -p "127.0.0.1:${HOST_PORT}:${CONTAINER_PORT}" \
+            "$IMAGE_NAME"
+
+      - name: Wait for HTTP 200 on /
+        run: |
+          start_time=$(date +%s)
+          deadline=$((start_time + TIMEOUT_SECONDS))
+          status_code="000"
+
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            running=$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || echo "false")
+            if [ "$running" != "true" ]; then
+              echo "ERROR: Container '$CONTAINER_NAME' stopped unexpectedly."
+              exit 1
+            fi
+
+            status_code=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 "http://127.0.0.1:${HOST_PORT}/" || true)
+            elapsed=$(( $(date +%s) - start_time ))
+            echo "Check at ${elapsed}s/${TIMEOUT_SECONDS}s: HTTP ${status_code}"
+
+            if [ "$status_code" = "200" ]; then
+              echo "SUCCESS: Vote app returned HTTP 200 on /."
+              exit 0
+            fi
+
+            sleep 1
+          done
+
+          echo "ERROR: Timed out after ${TIMEOUT_SECONDS}s without HTTP 200 (last status: ${status_code})."
+          exit 1
+
+      - name: Capture container logs on failure
+        if: failure()
+        run: |
+          if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+            echo "=== Container State ==="
+            docker inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}}' "$CONTAINER_NAME" || true
+            echo "=== Container Logs ==="
+            docker logs "$CONTAINER_NAME" || true
+          else
+            echo "Container '$CONTAINER_NAME' was not created before failure."
+          fi
+
+      - name: Clean up test container
+        if: always()
+        run: |
+          docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
